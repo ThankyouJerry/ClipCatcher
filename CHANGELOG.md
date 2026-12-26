@@ -1,3 +1,10 @@
+# v2.0.16 - 2026-12-26
+
+- 최종 결과 파일을 확인한 뒤에만 완료 처리하도록 수정했습니다.
+- 파일 다운로드·병합 단계의 진행률은 저장 완료 전 최대 99%로 유지합니다.
+- 다운로드 콘솔 및 오류 로그에서 서명 URL과 인증 정보를 가립니다.
+- 생성된 로컬 영상의 실제 구간 다운로드와 결과 파일 검증 테스트를 추가했습니다.
+
 # v2.0.15
 
 - Fix section-download progress stuck at 0% by consuming FFmpeg machine-readable progress, independent of quiet logging.
