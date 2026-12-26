@@ -8,14 +8,16 @@ import pytest
 from core.download_job import DownloadJob
 
 
-def test_binary_escapes_literal_percent_and_reports_after_move_path():
-    job = DownloadJob("https://example.com/video", "/tmp/100% %(title)s")
+def test_binary_escapes_literal_percent_and_reports_after_move_path(tmp_path):
+    result = tmp_path / "100% %(title)s.mp4"
+    result.write_bytes(b"media")
+    job = DownloadJob("https://example.com/video", str(tmp_path / "100% %(title)s"))
     completed = []
     job.download_completed.connect(completed.append)
     process = MagicMock()
     process.stdout = iter([
         '[download] Destination: /tmp/intermediate.webm\n',
-        'CLIPCATCHER_OUTPUT:/tmp/100% %(title)s.mp4\n',
+        f'CLIPCATCHER_OUTPUT:{result}\n',
     ])
     process.returncode = 0
     with patch("core.download_job.resolve_yt_dlp_binary", return_value="/tools/yt-dlp"), \
@@ -23,12 +25,14 @@ def test_binary_escapes_literal_percent_and_reports_after_move_path():
          patch("core.download_job.subprocess.Popen", return_value=process) as spawn:
         job._run_ytdlp_binary_download()
     command = spawn.call_args.args[0]
-    assert command[command.index("-o") + 1] == "/tmp/100%% %%(title)s.%(ext)s"
-    assert completed == ["/tmp/100% %(title)s.mp4"]
+    assert command[command.index("-o") + 1] == str(tmp_path / "100%% %%(title)s.%(ext)s")
+    assert completed == [str(result)]
 
 
-def test_package_reports_postprocessed_filename_and_escapes_template():
-    job = DownloadJob("https://example.com/video", "/tmp/100% %(title)s")
+def test_package_reports_postprocessed_filename_and_escapes_template(tmp_path):
+    result = tmp_path / "final.mp4"
+    result.write_bytes(b"media")
+    job = DownloadJob("https://example.com/video", str(tmp_path / "100% %(title)s"))
     completed = []
     job.download_completed.connect(completed.append)
     options = {}
@@ -40,7 +44,7 @@ def test_package_reports_postprocessed_filename_and_escapes_template():
 
         def extract(*args, **kwargs):
             for callback in opts["postprocessor_hooks"]:
-                callback({"status": "finished", "info_dict": {"filepath": "/tmp/final.mp4"}})
+                callback({"status": "finished", "info_dict": {"filepath": str(result)}})
             return {"id": "video", "ext": "webm"}
 
         ydl.extract_info.side_effect = extract
@@ -50,8 +54,8 @@ def test_package_reports_postprocessed_filename_and_escapes_template():
     with patch("core.download_job.yt_dlp.YoutubeDL", side_effect=create_ydl), \
          patch("core.download_job.get_ffmpeg_binary", return_value="/tools/ffmpeg"):
         job._run_ytdlp_package_download()
-    assert options["outtmpl"] == "/tmp/100%% %%(title)s.%(ext)s"
-    assert completed == ["/tmp/final.mp4"]
+    assert options["outtmpl"] == str(tmp_path / "100%% %%(title)s.%(ext)s")
+    assert completed == [str(result)]
 
 
 @pytest.mark.skipif(os.name == "nt", reason="POSIX process-group cancellation")

@@ -16,6 +16,7 @@ import yt_dlp
 from core.dependency_check import resolve_yt_dlp_binary
 from core.segment_downloader import SegmentDownloader
 from core.ffmpeg_utils import get_ffmpeg_binary
+from core.error_diagnostics import sanitize_error
 from core.url_utils import is_youtube_url, parse_media_url
 
 
@@ -106,6 +107,16 @@ class DownloadJob:
             self.process = None
             self._cleanup_cookie_file()
     
+    def _complete_download(self, output_path):
+        """Only report success once a nonempty final file actually exists."""
+        if self.should_stop:
+            return
+        path = Path(output_path)
+        if not path.is_file() or path.stat().st_size == 0:
+            raise RuntimeError("다운로드가 종료되었지만 저장된 결과 파일이 없거나 비어 있습니다.")
+        self.status_changed.emit("완료")
+        self.download_completed.emit(str(path))
+
     def _run_manual_download(self):
         """Run manual segment download"""
         loop = asyncio.new_event_loop()
@@ -140,7 +151,7 @@ class DownloadJob:
             def progress_callback(current, total):
                 if self.should_stop:
                     raise RuntimeError("사용자가 다운로드를 취소했습니다.")
-                progress = int((current / total) * 100) if total > 0 else 0
+                progress = min(99, int((current / total) * 100)) if total > 0 else 0
                 self.progress_updated.emit(progress, 0, 0)
                 self.status_changed.emit(f"다운로드 중... ({current}/{total} 세그먼트)")
 
@@ -169,8 +180,7 @@ class DownloadJob:
                 )
             )
 
-            self.status_changed.emit("완료")
-            self.download_completed.emit(output_path)
+            self._complete_download(output_path)
 
         except Exception as exc:
             if not self.should_stop:
@@ -186,9 +196,18 @@ class DownloadJob:
         service because the bundled Python package can lag behind site changes.
         """
         self._refresh_clip_stream_url()
-        if resolve_yt_dlp_binary():
+        parsed = parse_media_url(self.url)
+        chzzk_vod = parsed and parsed.get("type") == "vod"
+        if chzzk_vod and getattr(sys, "frozen", False):
+            self._run_ytdlp_binary_download([sys.executable, "--run-yt-dlp"])
+        elif chzzk_vod and self.use_subprocess:
+            entrypoint = str(Path(__file__).resolve().parents[1] / "main.py")
+            self._run_ytdlp_binary_download([sys.executable, entrypoint, "--run-yt-dlp"])
+        elif chzzk_vod:
+            self._run_ytdlp_package_download()
+        elif resolve_yt_dlp_binary():
             self._run_ytdlp_binary_download()
-        elif self.use_subprocess:
+        elif self.use_subprocess or getattr(sys, "frozen", False):
             # CLI cancellation must include package-backed FFmpeg subprocesses.
             prefix = ([sys.executable, "--run-yt-dlp"] if getattr(sys, "frozen", False)
                       else [sys.executable, "-m", "yt_dlp"])
@@ -237,10 +256,14 @@ class DownloadJob:
             "--fragment-retries", "10",
             "--extractor-retries", "3",
         ]
+        parsed = parse_media_url(self.url)
+        if parsed and parsed.get("type") == "vod":
+            cmd += ["--downloader", "dash:ffmpeg"]
         fmt = select_download_format(self.url, self.format_selector)
         cmd += ["-f", fmt]
         cmd += ["--merge-output-format", "mp4"]
         cmd += ["--print", "after_move:CLIPCATCHER_OUTPUT:%(filepath)s", "--progress"]
+        cmd += ["--downloader-args", "ffmpeg:-progress pipe:1 -nostats -stats_period 0.5"]
         cmd += ["--newline"]        # 진행률 한 줄씩 출력
         cmd += ["--no-warnings"]
         cmd += ["-o", output_template]
@@ -350,27 +373,39 @@ class DownloadJob:
                 return
 
             line = line.strip()
-            print(f"YTDLP OUT: {line}")
+            # Logs must not expose signed URLs or authentication material.
+            print(f"YTDLP OUT: {sanitize_error(line)}")
             if line:
                 recent_lines.append(line)
                 if len(recent_lines) > 20:
                     recent_lines.pop(0)
 
+            # Machine-readable FFmpeg progress remains available when --print
+            # makes yt-dlp/FFmpeg quiet. It is line-delimited even off a TTY.
+            if line.startswith("out_time="):
+                elapsed = _ftime_to_secs(line.split("=", 1)[1])
+                if section_duration and section_duration > 0:
+                    pct = max(0, min(int(elapsed / section_duration * 100), 99))
+                    self.progress_updated.emit(pct, 0, 0)
+                    self.status_changed.emit(f"구간 다운로드 중... {pct}%")
+                else:
+                    self.status_changed.emit(f"다운로드 중... {elapsed:.1f}초 처리")
+
             # ── [download] X% 진행률 (일반 다운로드) ───────────
             pm = pct_re.search(line)
             if pm:
-                pct   = int(float(pm.group(1)))
+                pct   = max(0, min(99, int(float(pm.group(1)))))
                 speed = _parse_speed(speed_re.search(line)) if speed_re.search(line) else 0
                 eta   = _parse_eta(eta_re.search(line).group(1)) if eta_re.search(line) else 0
                 self.progress_updated.emit(pct, speed, eta)
-                self.status_changed.emit(f"다운로드 중... {pm.group(1)}%")
+                self.status_changed.emit(f"다운로드 중... {pct}%")
 
             # ── ffmpeg frame= time= 진행률 (재인코딩) ──────────
             elif 'time=' in line and 'frame=' in line:
                 ft = ftime_re.search(line)
                 if ft and section_duration and section_duration > 0:
                     elapsed = _ftime_to_secs(ft.group(1))
-                    pct = min(int(elapsed / section_duration * 100), 99)
+                    pct = max(0, min(int(elapsed / section_duration * 100), 99))
                     sm = fspeed_re.search(line)
                     if sm:
                         spd = float(sm.group(1))
@@ -403,11 +438,10 @@ class DownloadJob:
             print(f"DEBUG: yt-dlp finished with code {proc.returncode}")
             if proc.returncode != 0:
                 tail = "\n".join(recent_lines[-6:]) if recent_lines else ""
-                detail = f"\n최근 로그:\n{tail}" if tail else ""
+                detail = f"\n최근 로그:\n{sanitize_error(tail)}" if tail else ""
                 raise Exception(f"yt-dlp 다운로드 실패 (코드 {proc.returncode}){detail}")
 
-            self.status_changed.emit("완료")
-            self.download_completed.emit(output_path)
+            self._complete_download(output_path)
         finally:
             if self.cookie_file and os.path.exists(self.cookie_file.name):
                 try:
@@ -477,6 +511,11 @@ class DownloadJob:
             
             self.status_changed.emit("다운로드 시작 중...")
             
+            parsed = parse_media_url(self.url)
+            if parsed and parsed.get("type") == "vod":
+                from core.chzzk_dash_compat import install_chzzk_dash_compat
+                install_chzzk_dash_compat()
+                ydl_opts['external_downloader'] = {'dash': 'ffmpeg'}
             with yt_dlp.YoutubeDL(ydl_opts) as ydl:
                 if self.should_stop:
                     return
@@ -484,9 +523,8 @@ class DownloadJob:
                 if info:
                     actual_output_path = ydl.prepare_filename(info)
             
-            self.status_changed.emit("완료")
             final_path = postprocessed_path or actual_output_path or (self.output_path + '.mp4')
-            self.download_completed.emit(final_path)
+            self._complete_download(final_path)
             
         except Exception as e:
             self.download_error.emit(str(e))
@@ -510,7 +548,7 @@ class DownloadJob:
                 
                 progress = 0
                 if total_bytes > 0:
-                    progress = int((downloaded_bytes / total_bytes) * 100)
+                    progress = max(0, min(99, int((downloaded_bytes / total_bytes) * 100)))
                 
                 speed = d.get('speed', 0) or 0
                 eta = d.get('eta', 0) or 0
@@ -532,7 +570,7 @@ class DownloadJob:
         
         elif d['status'] == 'finished':
             self.status_changed.emit("병합 중...")
-            self.progress_updated.emit(100, 0, 0)
+            self.progress_updated.emit(99, 0, 0)
     
     def stop(self):
         """Request cancellation without blocking the GUI thread."""

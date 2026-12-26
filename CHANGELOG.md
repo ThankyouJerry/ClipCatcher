@@ -1,6 +1,27 @@
+# v2.0.16 - 2026-12-26
+
+- 최종 결과 파일을 확인한 뒤에만 완료 처리하도록 수정했습니다.
+- 파일 다운로드·병합 단계의 진행률은 저장 완료 전 최대 99%로 유지합니다.
+- 다운로드 콘솔 및 오류 로그에서 서명 URL과 인증 정보를 가립니다.
+- 생성된 로컬 영상의 실제 구간 다운로드와 결과 파일 검증 테스트를 추가했습니다.
+
+# v2.0.15
+
+- Fix section-download progress stuck at 0% by consuming FFmpeg machine-readable progress, independent of quiet logging.
+- Add regression coverage for intermediate progress and completion path.
+
 # 변경 이력
 
 ClipCatcher의 사용자에게 영향을 주는 변경 사항을 버전별로 기록합니다.
+
+## [2.0.14] - 2026-11-06
+
+- 단일 파일 바이트 구간을 사용하는 CHZZK DASH 목록에서 선택 속성 `sourceURL`이 없어 실패하던 파싱 경로를 지원합니다. 원래 미디어 주소와 화질·코덱·DRM 표시는 보존합니다.
+- 구버전 외부 yt-dlp가 최신 번들을 가리는 문제를 수정하고 CHZZK VOD에는 호환 처리된 번들을 사용합니다.
+- 전체 오류 상세 창과 URL·자격정보를 제거하는 로컬 진단 로그를 추가했습니다.
+- API 오류의 HTTP 상태·프록시·TLS·시간초과 원인을 구별합니다.
+- 기존 설정과 다운로드 자료는 변경하지 않습니다.
+- macOS의 설치 실행파일로 생성한 로컬 DASH 영상·음성의 구간 저장 및 전체 디코딩을 검증했습니다. 모든 서비스·영상·네트워크에 대한 성공 보장은 아닙니다.
 
 ## [2.0.13] - 2026-10-18
 
