@@ -30,7 +30,7 @@ jobs:
       - run: python -m pip install -r requirements-headless.txt pytest
       - run: python src/main.py --cli check
       - run: python src/main.py --smoke
-      - run: python -m pytest -q tests/test_cli.py tests/test_headless_regressions.py tests/test_headless_integration.py tests/test_url_utils.py tests/test_segment_downloader.py tests/test_app_tools.py tests/test_dependency_check.py
+      - run: python -m pytest -q tests/test_cli.py tests/test_headless_regressions.py tests/test_headless_integration.py tests/test_url_utils.py tests/test_segment_downloader.py tests/test_clear_fast_replay.py tests/test_app_tools.py tests/test_dependency_check.py
   gui-regressions:
     name: GUI regressions (${{ matrix.os }})
     runs-on: ${{ matrix.os }}

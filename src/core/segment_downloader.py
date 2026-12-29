@@ -8,6 +8,7 @@ import os
 import re
 import signal
 import shutil
+import struct
 import subprocess
 import tempfile
 import time
@@ -148,6 +149,7 @@ class SegmentDownloader:
         async with aiohttp.ClientSession(headers=headers, timeout=timeout) as self.session:
             # Parse m3u8
             manifest_content = await self._fetch_text(m3u8_url)
+            self._validate_clear_playlist(manifest_content)
             base_url = self._get_base_url(m3u8_url)
             
             # Check if it's a master playlist
@@ -172,6 +174,8 @@ class SegmentDownloader:
             init_segment = manifest.get('init_segment')
             all_segments = manifest.get('media_segments', [])
             
+            if not init_segment:
+                raise RuntimeError("초기화 조각이 없는 HLS 형식은 지원하지 않습니다. 일반 다시보기 변환 후 재시도해주세요.")
             if not all_segments:
                 raise Exception("No media segments found in m3u8")
             if len(all_segments) > self.SEGMENT_COUNT_LIMIT:
@@ -213,6 +217,7 @@ class SegmentDownloader:
                         str(init_path),
                         cancel_callback=cancel_callback,
                     )
+                    self._validate_mp4_fragment(init_path, initialization=True)
                     current += 1
                     if progress_callback:
                         progress_callback(current, total_segments)
@@ -229,6 +234,7 @@ class SegmentDownloader:
                         str(seg_path),
                         cancel_callback=cancel_callback,
                     )
+                    self._validate_mp4_fragment(seg_path, initialization=False)
                     segment_paths.append(seg_path)
                     
                     current += 1
@@ -323,8 +329,68 @@ class SegmentDownloader:
                         return urllib.parse.urljoin(base_url, url_line)
         return None
     
+    @staticmethod
+    def _validate_clear_playlist(content: str):
+        """Fail closed on encryption, unsupported tags, or non-HLS responses."""
+        lines = content.lstrip().splitlines()
+        if not lines or lines[0].strip() != '#EXTM3U':
+            raise RuntimeError("올바른 HLS 재생목록이 아닙니다. 일반 다시보기 변환 후 재시도해주세요.")
+        for line in lines:
+            line = line.strip().upper()
+            if line.startswith(('#EXT-X-KEY:', '#EXT-X-SESSION-KEY:')):
+                if line != '#EXT-X-KEY:METHOD=NONE':
+                    raise RuntimeError("암호화 또는 보호된 HLS 영상은 지원하지 않습니다.")
+            if line.startswith(('#EXT-X-BYTERANGE:', '#EXT-X-PART:', '#EXT-X-PRELOAD-HINT:', '#EXT-X-DISCONTINUITY', '#EXT-X-MAP:')):
+                if (line == '#EXT-X-DISCONTINUITY' or line.startswith(('#EXT-X-BYTERANGE:', '#EXT-X-PART:', '#EXT-X-PRELOAD-HINT:'))
+                        or (line.startswith('#EXT-X-MAP:') and 'BYTERANGE=' in line)):
+                    raise RuntimeError("지원하지 않는 HLS 조각 형식입니다. 일반 다시보기 변환 후 재시도해주세요.")
+        if sum(line.strip().upper().startswith('#EXT-X-MAP:') for line in lines) > 1:
+            raise RuntimeError("초기화 조각이 변경되는 HLS 형식은 지원하지 않습니다.")
+
+    @staticmethod
+    def _validate_mp4_fragment(path: Path, initialization: bool):
+        """Validate known fragmented MP4 box layout before local FFmpeg demuxing.
+
+        This is a conservative allowlist for the existing CHZZK fMP4 backend;
+        it does not decode, decrypt, rewrite or relabel network playlists.
+        """
+        expected = {b'ftyp', b'moov'} if initialization else {b'moof', b'mdat'}
+        allowed = ({b'ftyp', b'moov', b'free', b'skip'} if initialization else
+                   {b'styp', b'sidx', b'emsg', b'prft', b'moof', b'mdat', b'free', b'skip'})
+        protection = (b'pssh', b'sinf', b'schm', b'tenc', b'encv', b'enca', b'senc')
+        total = path.stat().st_size
+        found = set()
+        with path.open('rb') as stream:
+            position = 0
+            while position < total:
+                stream.seek(position)
+                header = stream.read(8)
+                if len(header) != 8:
+                    raise RuntimeError("잘못된 MP4 조각 구조입니다.")
+                size, kind = struct.unpack('>I4s', header)
+                header_size = 8
+                if size == 1:
+                    extended = stream.read(8)
+                    if len(extended) != 8:
+                        raise RuntimeError("잘못된 MP4 조각 구조입니다.")
+                    size = struct.unpack('>Q', extended)[0]
+                    header_size = 16
+                if kind not in allowed or size < header_size or position + size > total:
+                    raise RuntimeError("지원하지 않거나 손상된 MP4 조각입니다.")
+                found.add(kind)
+                if kind in (b'moov', b'moof'):
+                    if size > 16 * 1024 * 1024:
+                        raise RuntimeError("MP4 메타데이터 조각이 허용 크기를 초과했습니다.")
+                    payload = stream.read(size - header_size)
+                    if any(marker in payload for marker in protection):
+                        raise RuntimeError("암호화 또는 보호된 MP4 영상은 지원하지 않습니다.")
+                position += size
+        if not expected.issubset(found):
+            raise RuntimeError("MP4 필수 조각이 없거나 다른 형식입니다.")
+
     def _parse_m3u8(self, content: str) -> Dict:
         """Parse m3u8 content including durations"""
+        self._validate_clear_playlist(content)
         lines = content.strip().split('\n')
         
         init_segment = None
@@ -439,7 +505,11 @@ class SegmentDownloader:
             port = parts.port
         except ValueError as exc:
             raise RuntimeError("올바르지 않은 HLS URL입니다.") from exc
-        if parts.scheme != "https" or not parts.hostname or port not in {None, 443}:
+        host = (parts.hostname or "").lower()
+        trusted = any(host == root or host.endswith("." + root) for root in
+                      ("naver.com", "navercdn.com", "pstatic.net"))
+        if (parts.scheme != "https" or not trusted or parts.username or parts.password
+                or port not in {None, 443}):
             raise RuntimeError("안전하지 않은 HLS URL을 차단했습니다.")
     
     def _combine_segments(
