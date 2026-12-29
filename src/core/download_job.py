@@ -16,7 +16,7 @@ import yt_dlp
 from core.dependency_check import resolve_yt_dlp_binary
 from core.segment_downloader import SegmentDownloader
 from core.ffmpeg_utils import get_ffmpeg_binary
-from core.error_diagnostics import sanitize_error
+from core.error_diagnostics import sanitize_error, annotate_hls_compat_error
 from core.url_utils import is_youtube_url, parse_media_url
 
 
@@ -99,7 +99,7 @@ class DownloadJob:
             else:
                 self._run_ytdlp_download()
         except Exception as e:
-            self.download_error.emit(str(e))
+            self.download_error.emit(annotate_hls_compat_error(str(e)))
         finally:
             # A parser, stream, or callback failure must not leave yt-dlp alive.
             if self.process is not None and self.process.poll() is None:
@@ -139,6 +139,9 @@ class DownloadJob:
                 )
                 self._run_ytdlp_download()
                 return
+
+            if not api.is_clear_fast_replay(fresh_metadata):
+                raise RuntimeError("공개·비암호화 빠른 다시보기로 확인할 수 없습니다. 일반 다시보기 변환 후 재시도해주세요.")
 
             m3u8_url = api.get_master_playlist_url(fresh_metadata)
             if not m3u8_url:
@@ -184,7 +187,7 @@ class DownloadJob:
 
         except Exception as exc:
             if not self.should_stop:
-                self.download_error.emit(f"수동 다운로드 실패: {str(exc)}")
+                self.download_error.emit(annotate_hls_compat_error(f"수동 다운로드 실패: {str(exc)}"))
         finally:
             loop.close()
             asyncio.set_event_loop(None)
@@ -321,6 +324,7 @@ class DownloadJob:
             self.stop()
             return
         recent_lines = []
+        hls_compat_cause = None
 
         # 진행률 파싱용 패턴
         pct_re    = _re.compile(r'\[download\]\s+([\d.]+)%')
@@ -376,6 +380,8 @@ class DownloadJob:
             # Logs must not expose signed URLs or authentication material.
             print(f"YTDLP OUT: {sanitize_error(line)}")
             if line:
+                if "mismatches allowed extensions" in line.lower():
+                    hls_compat_cause = line
                 recent_lines.append(line)
                 if len(recent_lines) > 20:
                     recent_lines.pop(0)
@@ -438,8 +444,10 @@ class DownloadJob:
             print(f"DEBUG: yt-dlp finished with code {proc.returncode}")
             if proc.returncode != 0:
                 tail = "\n".join(recent_lines[-6:]) if recent_lines else ""
-                detail = f"\n최근 로그:\n{sanitize_error(tail)}" if tail else ""
-                raise Exception(f"yt-dlp 다운로드 실패 (코드 {proc.returncode}){detail}")
+                if hls_compat_cause and hls_compat_cause not in tail:
+                    tail = hls_compat_cause + "\n" + tail
+                detail = f"\n최근 로그:\n{tail}" if tail else ""
+                raise Exception(annotate_hls_compat_error(f"yt-dlp 다운로드 실패 (코드 {proc.returncode}){detail}"))
 
             self._complete_download(output_path)
         finally:
@@ -527,7 +535,7 @@ class DownloadJob:
             self._complete_download(final_path)
             
         except Exception as e:
-            self.download_error.emit(str(e))
+            self.download_error.emit(annotate_hls_compat_error(str(e)))
         
         finally:
             if self.cookie_file and os.path.exists(self.cookie_file.name):

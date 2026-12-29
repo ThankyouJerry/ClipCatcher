@@ -178,6 +178,9 @@ class ChzzkAPI:
             "vod_status": vod_status,
             "is_downloadable": vod_status == "ABR_HLS",
             "liveRewindPlaybackJson": video.get("liveRewindPlaybackJson"),
+            "adult": video.get("adult"),
+            "paid_product_id": video.get("paidProductId"),
+            "blind_type": video.get("blindType"),
             "url": page_url,
         }
 
@@ -366,6 +369,27 @@ class ChzzkAPI:
             )
         resolutions.sort(key=lambda item: item["height"], reverse=True)
         return resolutions
+
+    @staticmethod
+    def is_clear_fast_replay(video_data: Dict) -> bool:
+        """Allow only explicitly public, unpaid, unprotected HLS replay metadata."""
+        if (video_data.get("adult") is not False or "paid_product_id" not in video_data
+                or video_data.get("paid_product_id") is not None or "blind_type" not in video_data
+                or video_data.get("blind_type") is not None):
+            return False
+        try:
+            playback = json.loads(video_data.get("liveRewindPlaybackJson") or "{}")
+        except (TypeError, json.JSONDecodeError):
+            return False
+        if not isinstance(playback, dict):
+            return False
+        meta = playback.get("meta") or {}
+        if not isinstance(meta, dict) or meta.get("paidLive") is not False or meta.get("playbackAuthType") != "NONE":
+            return False
+        media_list = playback.get("media")
+        return (isinstance(media_list, list) and len(media_list) == 1
+                and isinstance(media_list[0], dict) and media_list[0].get("protocol") == "HLS"
+                and bool(media_list[0].get("path")))
 
     @staticmethod
     def get_master_playlist_url(video_data: Dict) -> Optional[str]:
