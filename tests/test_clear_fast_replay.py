@@ -56,7 +56,7 @@ def test_existing_cli_fast_replay_route_with_synthetic_mp4_and_unchanged_ffmpeg(
     ffmpeg=shutil.which('ffmpeg'); ffprobe=shutil.which('ffprobe')
     if not ffmpeg or not ffprobe: pytest.skip('requires local ffmpeg and ffprobe')
     source=tmp_path/'source'; source.mkdir()
-    subprocess.run([ffmpeg,'-hide_banner','-loglevel','error','-f','lavfi','-i','color=c=blue:s=160x90:r=25','-f','lavfi','-i','sine=frequency=220:sample_rate=48000','-t','4','-c:v','libx264','-g','25','-c:a','aac','-f','hls','-hls_segment_type','fmp4','-hls_time','1','-hls_playlist_type','vod','-hls_segment_filename',str(source/'seg%02d.m4v'),str(source/'variant.m3u8')],check=True)
+    subprocess.run([ffmpeg,'-hide_banner','-loglevel','error','-f','lavfi','-i','color=c=blue:s=160x90:r=25','-f','lavfi','-i','sine=frequency=220:sample_rate=48000','-t','4','-c:v','libx264','-g','25','-c:a','aac','-f','hls','-hls_segment_type','fmp4','-hls_time','1','-hls_playlist_type','vod','-hls_fmp4_init_filename','init.mp4','-hls_segment_filename','seg%02d.m4v','variant.m3u8'],check=True,cwd=source)
     fetched=[]
     async def text(downloader, url):
         downloader._validate_https_url(url)
